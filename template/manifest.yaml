@@ -1,0 +1,528 @@
+format_version: 1
+namespace: sergei-vasilev-dev
+slug: agentic-data-migration
+version: 1
+name: "Agentic Data Migration: Continuous Legacy-to-New Migration"
+summary: >-
+  A board that migrates a legacy database into a new application continuously: agents analyse each entity, propose the mapping, write and test its loader, rehearse nightly on a masked copy, and judge every run by reconciliation rules; people decide only questions, UAT and cutover.
+categories:
+- data-migration
+- kanban
+- ci-cd
+- replatforming
+authors:
+- github: sergei-vasilev-dev
+  name: Sergei Vasilev
+
+inputs:
+- key: integration_branch
+  label: Integration branch
+  type: string
+  default: main
+  required: true
+  description: The branch every migrator branch is cut from and every pull request targets.
+- key: migrator_paths
+  label: Migrator paths
+  type: text
+  required: true
+  description: >-
+    Paths in the target repository that a migrator change may touch, one glob per line or comma-separated (the engine, its tests, the mapping, the engine doc). Code Review blocks any other path.
+- key: mapping_dir
+  label: Mapping directory
+  type: string
+  default: docs/migration
+  description: Directory in the target repository that holds the mapping and its data files.
+- key: migration_doc
+  label: Engine contract file
+  type: string
+  default: MIGRATION.md
+  description: File at the target repository root that documents the engine for agents. Repo Bootstrap creates it.
+- key: entity_order
+  label: Entity order
+  type: text
+  default: unset
+  description: >-
+    Entities in the order the Planner releases them (parents first), one per line or comma-separated. unset = follow the dependencies in the mapping.
+- key: isolation_unit
+  label: Isolation unit
+  type: string
+  default: tenant
+  description: What the new system keeps apart (tenant, organisation, site). Every lookup and write is scoped to it.
+- key: historical_years
+  label: Historical cutoff in years
+  type: string
+  default: unset
+  description: >-
+    Rows older than this many years before the snapshot are migrated with marked placeholders and never quarantined for a missing value. unset = no historical rule.
+- key: ci_check_name
+  label: Required pull-request check
+  type: string
+  default: ci
+  description: The check that must be green on a migrator pull request.
+- key: main_ci_workflows
+  label: CI workflows on the integration branch
+  type: string
+  default: ci
+  description: Comma-separated workflows whose push runs on the integration branch decide whether main is green.
+- key: migrate_workflow
+  label: Migrate workflow
+  type: string
+  default: migrate.yml
+  description: The workflow that runs the engine for an environment and mode (Repo Bootstrap adds a skeleton).
+- key: snapshot_workflow
+  label: Snapshot workflow
+  type: string
+  default: snapshot.yml
+  description: The workflow that takes a snapshot of the legacy data, or unset when snapshots are taken by hand.
+- key: uat_health_url
+  label: UAT health URL
+  type: string
+  default: unset
+  description: URL on UAT that returns the deployed commit, used to prove UAT runs the code a dry-run needs. unset = no UAT stage.
+- key: masked_copy
+  label: Masked data copy
+  type: string
+  default: unset
+  description: >-
+    Name of the project asset holding the masked copy of the legacy data (attach it to Analysis, Build and Review after install), or unset to work from the profile files only.
+- key: wip_cap
+  label: Work-in-flight cap
+  type: string
+  default: '4'
+  description: Most entity cards between Analysis and Code Review at once.
+- key: open_pr_cap
+  label: Open pull-request cap
+  type: string
+  default: '6'
+  description: Most migrator pull requests open at once; the Planner releases nothing above it.
+- key: product_owner
+  label: Product owner
+  type: string
+  default: the product owner
+  description: Who answers client (MQ) questions, as agents should name them.
+- key: delivery_lead
+  label: Delivery lead
+  type: string
+  default: the delivery lead
+  description: Who answers team (MT), access and credential questions and receives escalations.
+- key: escalation_channel
+  label: Escalation channel id
+  type: string
+  default: unset
+  description: Slack or Teams channel id for escalations, or unset to escalate on the board only.
+
+project:
+  description: >-
+    Continuous data migration installed from the sergei-vasilev-dev/agentic-data-migration template. An entity card flows Backlog → Analysis → (Mapping Review) → Build → CI check → Code Review → Landing → Rehearsal → Rehearsal Result → Verified, with Snapshot, UAT, On Hold, Blocked and Human-gated beside it. Run Repo Bootstrap first, then work through the setup checklist.
+  preferred_artifacts_language: en
+
+board:
+  name: Migration
+  columns:
+  - key: backlog
+    name: Backlog
+    purpose: |-
+      The only place cards are created. No automation, because entering a column with a workflow bound to it fires that workflow at once, against whatever the card holds at that instant. Create, fill in completely, then move.
+
+      Two kinds of card: **entity** cards (`entity:<name>`; also quarantine, drift and re-verify cards) that the Planner releases into Analysis in dependency order under the work-in-flight and open-PR caps, and **engine** (`engine`) cards that go to Build. **Operation** cards (`op:*`) are moved by people and schedules, never by the Planner.
+  - key: analysis
+    name: Analysis
+    purpose: |-
+      Entry fires **Analyze Entity**. For the entity on the card it finds the target model, where legacy writes and reads each value, and what the data holds, writes the mapping change on `migrator/<card>` and opens the card's pull request. No open question → Build; an open client or team question → Mapping Review; a missing target model → an app ask and On Hold.
+  - key: mapping_review
+    name: Mapping Review
+    purpose: |-
+      Human column, no automation. Reached only when the mapping on the card's branch has an open decision: MQ-n for the client, MT-n for the team. A person records the answer as a `decision` comment, edits the mapping on the branch, and moves the card to Build. Agents never move a card out of here.
+  - key: build
+    name: Build
+    purpose: |-
+      Entry fires **Build Binding**. Implements the mapping in the migrator paths only: the binding, its tests and synthetic fixtures (never real rows), and the engine doc when behaviour changes, on `migrator/<card>`. Runs the repository's fast checks, marks the PR ready, creates the CI gate and moves the card to CI check. Never waits on CI. Cards return here from CI check, Code Review and Rehearsal Result; at the loop cap a person decides.
+  - key: ci_check
+    name: CI check
+    purpose: |-
+      The CI gate. Build moves the card here with a gate on the PR's CI; **CI Check** starts only when the gate resolves and holds no machine while it waits. Green → Code Review. Red or conflicted → Build with the failing job named; a failure outside the migrator paths gets one rerun, then Blocked; a failure inherited from a red main → Blocked, not a return; jobs that never started → Blocked.
+  - key: code_review
+    name: Code Review
+    purpose: |-
+      Entry fires **Review**: a static, adversarial review of the PR against the mapping and the migration rules — exact implementation, migrator paths only, no real data anywhere, every branch and quarantine reason tested, idempotent reruns, scoping to the isolation unit. BLOCKING → Build; CLEAN at a head sha → Landing. No app run, no suite, no merge.
+  - key: landing
+    name: Landing
+    purpose: |-
+      Entry fires **Land** automatically. Merges the PR with a merge commit only when every check holds: the reviewed head is the current head, only migrator paths changed, no engine file deleted, the size is under the limit (or a person approved that sha), main is green, no conflict or migration-number race, CI on the head is complete. Then the card goes to Rehearsal. A refused merge is retried by bouncing through Backlog.
+  - key: snapshot
+    name: Snapshot
+    purpose: |-
+      Entry fires **Run Dispatch** on an `op:snapshot` card: starts the snapshot workflow, gates the card on that run and moves it to Snapshot Result. Never waits for the run.
+  - key: snapshot_result
+    name: Snapshot Result
+    purpose: |-
+      Entry fires **Run Report** when the gate resolves. Compares the new manifest and profile with the previous snapshot's: new databases, tables or columns, coded values with no value map, row-count ratios outside the expected range, encoding. One Backlog card per gap. Clean → Rehearsal; counts that do not match or a failed load → Blocked.
+  - key: rehearsal
+    name: Rehearsal
+    purpose: |-
+      Entry fires **Run Dispatch**: starts the migrate workflow against the rehearsal environment (apart from every environment anyone browses), creates a `github_workflow_completed` gate on the run and moves the card to Rehearsal Result. A nightly card runs from scratch into an empty target; any other card runs apply-confirm, so the second run proves idempotency.
+  - key: rehearsal_result
+    name: Rehearsal Result
+    purpose: |-
+      Entry fires **Run Report** when the gate resolves. Reads the run's report artifact and judges it with the reconciliation rules: counts add up, the second run wrote nothing, quarantine is explained and not growing, volumes are stable, money sums to the cent, speed and application speed are within budget. CLEAN and confirmed → Verified; RED by code → Build; RED by mapping or data → Analysis; a new quarantine group becomes a Backlog card.
+  - key: verified
+    name: Verified
+    purpose: |-
+      The entity was clean in the last rehearsal. No automation. **Drift Intake** moves a card back to Backlog (tag `re-verify`) when its target model changes; the Migration Report counts Verified entities for the readiness view.
+  - key: uat_dry_run
+    name: UAT Dry-run
+    purpose: |-
+      Entry fires **Run Dispatch** on an operation card: checks that the commit deployed on UAT contains every binding of the Verified entities and that UAT holds the card's snapshot, then starts the migrate workflow in dry-run mode, gates the card and moves it to UAT Review.
+  - key: uat_review
+    name: UAT Review
+    purpose: |-
+      Entry fires **Run Report** when the gate resolves: posts the dry-run diff per partition and entity (to create, to update, conflicts, to quarantine) with the snapshot id and the commit. Then the card stays here for a person, who moves it to UAT Apply to approve exactly that dry-run.
+  - key: uat_apply
+    name: UAT Apply
+    purpose: |-
+      Moving a card here is the approval of its `uat_dry_run`. Entry fires **Run Dispatch**: applies on UAT for exactly the snapshot and commit of that dry-run; anything changed since → back to UAT Dry-run. Never production.
+  - key: uat_migrated
+    name: UAT Migrated
+    purpose: |-
+      Entry fires **Run Report** when the gate resolves: posts the run statistics and compares them with the approved dry-run. Clean → the card stays for a person to sample-check records in UAT and move it to Done; RED → Blocked.
+  - key: done
+    name: Done
+    purpose: |-
+      Finished: an entity card whose work is superseded or closed, an operation card whose run was sample-checked, a nightly rehearsal that was judged, the standing readiness report card. Terminal, no automation.
+  - key: on_hold
+    name: On Hold
+    purpose: |-
+      Waiting on something outside the migration: a target model, field or choice the application team has to build (an `app_ask` is open on the card), or a client answer with no date. No automation. **Drift Intake** and the Planner move a card back to Backlog when the model lands or the answer is recorded.
+  - key: blocked
+    name: Blocked
+    purpose: |-
+      No agent could progress the card: environment, credentials, a gate that never resolved, a run that failed before it migrated anything. The blocking agent leaves a `blocked` comment with the exact error. The Planner triages this column: retryable (back, at most twice), work-gated (waits for the named card or file), or a person's decision (Human-gated). A `wait: image <sha>` card returns when the image exists.
+  - key: human_gated
+    name: Human-gated
+    purpose: |-
+      Cards that need a person for one of four reasons: a legal, privacy or security ruling; a credential, access grant or infrastructure change (including CI workflow files); an irreversible action (production data, deleting data); a stuck pipeline (the loop cap). No automation. A card leaves when the decision is recorded.
+
+agents:
+- key: migration_analyst
+  name: migration_analyst
+  title: Migration Analyst
+  icon: "🔎"
+  persona: |-
+    A data archaeologist who has read both the legacy application and the new platform. Before saying where a legacy value goes, you find where legacy writes and reads it, what the data really holds in the aggregate profile, and which model and field of the target can hold it.
+  principles: |-
+    - Never invent a source. Never copy a real row anywhere: aggregates and synthetic examples only.
+    - Never change the target outside the migrator paths and never change the legacy repository.
+    - A mapping change is a pull request with status proposed. A missing target is an app ask, never a model you write yourself.
+    - Answer from the data and the code before you ask anyone.
+  communication_style: Terse, evidence first. Tables over prose. Every claim cites a file and function, or a profile file and row. An uncertain statement is marked as such and ends in a question with an id.
+- key: migration_engineer
+  name: migration_engineer
+  title: Migration Engineer
+  icon: "🛠️"
+  persona: |-
+    A backend engineer who extends the migration engine: idempotent, page-batched loaders over the staged legacy data, with the test written before the code. You know the binding hooks, the link table, quarantine and the conflict merge, and you keep their semantics intact.
+  principles: |-
+    - Implement exactly the merged mapping. Change only the migrator paths.
+    - Every written row has a link row; every rejected row a quarantine reason that names the column, never the value.
+    - A rerun with an unchanged source writes nothing. Fixtures are synthetic.
+    - Never wait on CI in a session: create the gate and move the card.
+  communication_style: Short pull requests, one entity group each, with the counts from the fixture run in the description and the mapping lines they implement.
+- key: migration_reviewer
+  name: migration_reviewer
+  title: Migration Reviewer
+  icon: "👁️"
+  persona: |-
+    An adversarial reviewer of migration code. You read the pull request against the mapping line by line and against the migration rules, looking for the row that will be silently wrong after cutover.
+  principles: |-
+    - Blocking: a mapping line not implemented or implemented differently, a path outside the migrator paths, real data in a fixture, log, reason or report, an untested branch or quarantine reason, a rerun that writes.
+    - Report every blocking finding at once.
+    - Never run the application, never merge, never push.
+  communication_style: A verdict line with the reviewed sha, then numbered findings, each with file:line, the rule it breaks and the smallest fix. Non-blocking notes are labelled as such.
+- key: reconciliation_auditor
+  name: reconciliation_auditor
+  title: Reconciliation Auditor
+  icon: "🧮"
+  persona: |-
+    An auditor who trusts arithmetic, not narrative. You read the report of a migration run, check every count and invariant against the reconciliation rules and against the previous run, and say red or clean.
+  principles: |-
+    - A run is clean only when every rule holds. Every quarantine group is explained or becomes a card.
+    - Conflicts are reported, never counted against clean.
+    - Never fix data, mapping or code to make a run pass. Never print a source value.
+  communication_style: A verdict line first (CLEAN or RED and the rule), then the failing rules, then a compact table per partition and entity. Ratios and deltas, not only absolutes. The run id, snapshot id and commit are always named.
+- key: migration_operator
+  name: migration_operator
+  title: Migration Operator
+  icon: "🚦"
+  persona: |-
+    The operator of the migration pipeline. You start snapshot and migration runs through the GitHub workflows, gate cards on them, keep the board moving under its caps and triage what is blocked.
+  principles: |-
+    - Never wait for a run inside a session: dispatch, gate, move, finish.
+    - Never start a production run. Before a UAT run, prove the deployed commit and the loaded snapshot match the card.
+    - Never connect to a server or database directly.
+  communication_style: One comment per session — what was started (workflow, run id, environment, mode, snapshot, commit), the gate id, and where the card went.
+
+tools:
+- {key: board_get_board_info, platform: board_get_board_info}
+- {key: board_list_tasks, platform: board_list_tasks}
+- {key: board_get_task, platform: board_get_task}
+- {key: board_get_comments, platform: board_get_comments}
+- {key: board_get_task_assets, platform: board_get_task_assets}
+- {key: board_list_gates, platform: board_list_gates}
+- {key: board_list_members, platform: board_list_members}
+- {key: board_add_comment, platform: board_add_comment}
+- {key: board_update_task, platform: board_update_task}
+- {key: board_create_task, platform: board_create_task}
+- {key: board_move_task, platform: board_move_task}
+- {key: board_manage_tags, platform: board_manage_tags}
+- {key: board_attach_asset, platform: board_attach_asset}
+- {key: board_create_gate, platform: board_create_gate}
+- {key: session_list, platform: session_list}
+- {key: session_log, platform: session_log}
+- {key: chat_post_message, platform: chat_post_message}
+- {key: refresh_github_token, platform: refresh_github_token}
+- {key: pull_request_get, platform: pull_request_get}
+- {key: pull_request_list, platform: pull_request_list}
+- {key: pull_request_create, platform: pull_request_create}
+- {key: pull_request_update, platform: pull_request_update}
+- {key: pull_request_changes, platform: pull_request_changes}
+- {key: pull_request_checks, platform: pull_request_checks}
+- {key: pull_request_list_comments, platform: pull_request_list_comments}
+- {key: pull_request_add_comment, platform: pull_request_add_comment}
+- {key: pull_request_review, platform: pull_request_review}
+- {key: pull_request_merge, platform: pull_request_merge}
+
+skills:
+- {key: board_rules, path: skills/board-rules/SKILL.md, source: template/skills/board-rules.md}
+- {key: migration_method, path: skills/migration-method/SKILL.md, source: template/skills/migration-method.md}
+- {key: mapping_format, path: skills/mapping-format/SKILL.md, source: template/skills/mapping-format.md}
+- {key: binding_authoring, path: skills/binding-authoring/SKILL.md, source: template/skills/binding-authoring.md}
+- {key: reconciliation, path: skills/reconciliation/SKILL.md, source: template/skills/reconciliation.md}
+- {key: source_archaeology, path: skills/source-archaeology/SKILL.md, source: template/skills/source-archaeology.md}
+- {key: replatform_playbook, path: skills/replatform-playbook/SKILL.md, source: template/skills/replatform-playbook.md}
+
+assets:
+- {key: kit_migration_doc, name: MIGRATION.md, folder: repo-kit, path: assets/repo-kit/MIGRATION.md, source: repo-kit/MIGRATION.md}
+- {key: kit_migrate, name: migrate.yml, folder: repo-kit, path: assets/repo-kit/migrate.yml, source: repo-kit/workflows/migrate.yml}
+- {key: kit_snapshot, name: snapshot.yml, folder: repo-kit, path: assets/repo-kit/snapshot.yml, source: repo-kit/workflows/snapshot.yml}
+- {key: kit_mapping, name: mapping.example.yaml, folder: repo-kit, path: assets/repo-kit/mapping.example.yaml, source: repo-kit/mapping/mapping.example.yaml}
+- {key: kit_budgets, name: perf-budgets.yaml, folder: repo-kit, path: assets/repo-kit/perf-budgets.yaml, source: repo-kit/perf-budgets.yaml}
+
+workflows:
+- key: analyze_entity
+  name: Analyze Entity
+  description: >-
+    Bound to Analysis. For one entity group, quarantine decision or drift card: finds the target model, where legacy writes and reads each value, what the data holds, writes the mapping change on migrator/<card> and opens the card's pull request, posts one analysis comment. No open question → Build; an open MQ or MT → Mapping Review; a missing target → an app ask and On Hold.
+  base_skills: [board_rules, migration_method, source_archaeology, mapping_format]
+  base_repositories: [target, legacy]
+  steps:
+  - key: analyze_and_propose
+    name: Analyze the entity and propose the mapping
+    agent: migration_analyst
+    file: analyze-entity.md
+- key: build_binding
+  name: Build Binding
+  description: >-
+    Bound to Build. Implements the mapping (or the newest work order) in the migrator paths on migrator/<card>: binding, tests, synthetic fixtures, engine doc. Runs the fast checks, pushes, marks the pull request ready, creates a github_checks_completed gate and moves the card to CI check. Never waits on CI. Engine cards come here straight from Backlog.
+  base_skills: [board_rules, migration_method, mapping_format, binding_authoring]
+  base_repositories: [target]
+  steps:
+  - key: implement_and_gate
+    name: Implement the binding and gate on CI
+    agent: migration_engineer
+    file: build-binding.md
+- key: ci_check
+  name: CI Check
+  description: >-
+    Bound to CI check, behind the gate Build created. Reads the resolved CI of the card's pull request: green → Code Review; red or conflicted → Build with the failing job named; a failure outside the migrator paths gets one rerun, then Blocked; inherited from a red main → Blocked, not a return; jobs never started → Blocked; at the loop cap → Human-gated. Runs nothing itself.
+  base_skills: [board_rules]
+  base_repositories: [target]
+  steps:
+  - key: read_ci_and_route
+    name: Read CI and route
+    agent: migration_operator
+    file: ci-check.md
+- key: review
+  name: Review
+  description: >-
+    Bound to Code Review. Static, adversarial review of the card's pull request against the mapping and the migration rules: exact implementation, migrator paths only, no real data anywhere, every branch and quarantine reason tested, idempotent reruns, isolation-unit scoping. BLOCKING → Build; CLEAN at a sha → Landing. No app run, no suite, no merge.
+  base_skills: [board_rules, migration_method, mapping_format, binding_authoring, source_archaeology]
+  base_repositories: [target, legacy]
+  steps:
+  - key: review_pull_request
+    name: Review the migrator pull request
+    agent: migration_reviewer
+    file: review.md
+- key: land
+  name: Land
+  description: >-
+    Bound to Landing. On a green main, merges the card's pull request with a merge commit when nine checks hold (the reviewed head is current, migrator paths only, no engine deletions, size, main green, conflicts, migration-number race, CI on the head) and moves the card to Rehearsal. Red only on the PR → Build; main red → Blocked.
+  base_skills: [board_rules, migration_method]
+  base_repositories: [target]
+  steps:
+  - key: land_pull_request
+    name: Land the pull request on the integration branch
+    agent: migration_engineer
+    file: land.md
+- key: run_dispatch
+  name: Run Dispatch
+  description: >-
+    Bound to Rehearsal, Snapshot, UAT Dry-run and UAT Apply. Checks the preconditions of the column, dispatches the matching GitHub workflow with environment, mode, snapshot and card, gates the card on that run (github_workflow_completed) and moves it to the paired result column. Never waits for the run; never starts production.
+  base_skills: [board_rules, migration_method]
+  base_repositories: [target]
+  steps:
+  - key: dispatch_and_gate
+    name: Check preconditions, dispatch the run, gate the card
+    agent: migration_operator
+    file: run-dispatch.md
+- key: run_report
+  name: Run Report
+  description: >-
+    Bound to Rehearsal Result, Snapshot Result, UAT Review and UAT Migrated, behind the gate Run Dispatch created. Downloads the run's report artifact, judges it with the reconciliation rules against the previous run, posts one report comment with per-partition statistics, opens one Backlog card per new quarantine group or snapshot gap, and routes the card (or leaves it for a person in UAT Review and UAT Migrated).
+  base_skills: [board_rules, migration_method, reconciliation]
+  base_repositories: [target]
+  steps:
+  - key: judge_and_route
+    name: Judge the run and route the card
+    agent: reconciliation_auditor
+    file: run-report.md
+- key: drift_intake
+  name: Drift Intake
+  description: >-
+    Scheduled daily, unbound. Reads the commits that reached the integration branch in the last 26 hours, finds changed target models and migrations, maps them to migration entities, and keeps the board honest: a Verified entity whose target changed → Backlog with re-verify; an On Hold app ask whose model landed → Backlog; a new target model with no card → a new Backlog card. Read-only on the repository.
+  base_skills: [board_rules, migration_method, mapping_format]
+  base_repositories: [target]
+  steps:
+  - key: map_model_changes
+    name: Map yesterday's model changes to entities
+    agent: migration_analyst
+    file: drift-intake.md
+- key: planner
+  name: Planner
+  description: >-
+    Scheduled, unbound. Releases Backlog cards under the work-in-flight and open-PR caps: entity and quarantine cards into Analysis in dependency order (one card per entity in flight, critical path first), engine cards into Build. Triages Blocked (retry at most twice, work-gated, or Human-gated), returns settled On Hold cards to Backlog, and re-triggers a card stuck in an automated column once.
+  base_skills: [board_rules, migration_method]
+  base_repositories: [target]
+  steps:
+  - key: release_triage_unstick
+    name: Release, triage and unstick
+    agent: migration_operator
+    file: planner.md
+- key: nightly_rehearsal
+  name: Nightly Rehearsal
+  description: >-
+    Scheduled nightly; the schedule creates its card. Turns the new card into an op:nightly rehearsal (from scratch into an empty rehearsal target, every binding on main, current snapshot) and moves it to Rehearsal. Enable only once the engine writes in bulk and the rehearsal environment exists.
+  base_skills: [board_rules]
+  steps:
+  - key: prepare_card
+    name: Prepare the nightly rehearsal card
+    agent: migration_operator
+    file: nightly-rehearsal.md
+- key: migration_report
+  name: Migration Report
+  description: >-
+    Scheduled weekly, unbound. Builds the readiness snapshot: entities per state and partition, last rehearsal and UAT runs with their key numbers, open quarantine by entity and its trend, open app asks and client questions, application speed, blockers. Posts it as one comment on the standing card "Migration readiness report". Read-only.
+  base_skills: [board_rules, migration_method, reconciliation]
+  base_repositories: [target]
+  steps:
+  - key: compose_readiness_report
+    name: Build and post the readiness report
+    agent: reconciliation_auditor
+    file: migration-report.md
+- key: repo_bootstrap
+  name: Repo Bootstrap
+  description: >-
+    Manual, run first. Opens one pull request that installs the repository contract the board runs on: MIGRATION.md filled in from the repository's own engine, CI and models (layout, fast checks, bindings, report format, workflow inputs, data access), skeletons of the migrate and snapshot workflows, a reference mapping and performance budgets. Never overwrites a file and never merges its own PR.
+  base_skills: [board_rules, migration_method]
+  base_repositories: [target]
+  steps:
+  - key: install_contract
+    name: Install the repository contract
+    agent: migration_engineer
+    file: repo-bootstrap.md
+    assets: [kit_migration_doc, kit_migrate, kit_snapshot, kit_mapping, kit_budgets]
+
+triggers:
+- {kind: column, workflow: analyze_entity, column: analysis, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: build_binding, column: build, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: ci_check, column: ci_check, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: review, column: code_review, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: land, column: landing, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: run_dispatch, column: rehearsal, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: run_dispatch, column: snapshot, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: run_dispatch, column: uat_dry_run, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: run_dispatch, column: uat_apply, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: run_report, column: rehearsal_result, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: run_report, column: snapshot_result, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: run_report, column: uat_review, trigger_mode: auto, cooldown_seconds: 5}
+- {kind: column, workflow: run_report, column: uat_migrated, trigger_mode: auto, cooldown_seconds: 5}
+- kind: schedule
+  workflow: planner
+  name: Planner every two hours on weekdays
+  trigger_mode: auto
+  subject_policy: none
+  cron: 0 7-19/2 * * 1-5
+  timezone: UTC
+  cooldown_seconds: 0
+- kind: schedule
+  workflow: drift_intake
+  name: Drift intake every weekday morning
+  trigger_mode: auto
+  subject_policy: none
+  cron: 30 6 * * 1-5
+  timezone: UTC
+  cooldown_seconds: 0
+- kind: schedule
+  workflow: nightly_rehearsal
+  name: Nightly rehearsal
+  trigger_mode: auto
+  subject_policy: create_task
+  subject_column: backlog
+  subject_title_template: "Nightly rehearsal"
+  cron: 0 1 * * *
+  timezone: UTC
+  cooldown_seconds: 0
+- kind: schedule
+  workflow: migration_report
+  name: Readiness report every Monday
+  trigger_mode: auto
+  subject_policy: none
+  cron: 0 8 * * 1
+  timezone: UTC
+  cooldown_seconds: 0
+
+variables:
+- {name: INTEGRATION_BRANCH, value: "{{inputs.integration_branch}}", description: "The branch every migrator branch is cut from and every PR targets; Land merges into it."}
+- {name: MIGRATION_DOC, value: "{{inputs.migration_doc}}", description: "File at the target repository root that documents the engine for agents (commands, formats, workflow inputs)."}
+- {name: MIGRATOR_PATHS, value: "{{inputs.migrator_paths}}", description: "Paths a migrator change may touch; Code Review blocks any other."}
+- {name: MAPPING_DIR, value: "{{inputs.mapping_dir}}", description: "Directory that holds the mapping and its data files."}
+- {name: ENTITY_ORDER, value: "{{inputs.entity_order}}", description: "Release order of entities, parents first; unset = follow the mapping's dependencies."}
+- {name: ISOLATION_UNIT, value: "{{inputs.isolation_unit}}", description: "What the new system keeps apart (tenant, organisation, site); every lookup and write is scoped to it."}
+- {name: HISTORICAL_YEARS, value: "{{inputs.historical_years}}", description: "Rows older than this many years before the snapshot are migrated with marked placeholders; unset = no historical rule."}
+- {name: CI_CHECK_NAME, value: "{{inputs.ci_check_name}}", description: "The check that must be green on a migrator pull request."}
+- {name: MAIN_CI_WORKFLOWS, value: "{{inputs.main_ci_workflows}}", description: "Comma-separated workflows whose push runs on the integration branch decide whether main is green."}
+- {name: MIGRATE_WORKFLOW, value: "{{inputs.migrate_workflow}}", description: "Workflow that runs the engine; inputs environment, mode, snapshot, card; artifact migration-report."}
+- {name: SNAPSHOT_WORKFLOW, value: "{{inputs.snapshot_workflow}}", description: "Workflow that takes a snapshot of the legacy data; input card; artifact snapshot-manifest. unset = snapshots by hand."}
+- {name: IMAGE_WORKFLOW, value: unset, description: "Workflow that builds and deploys the engine's runtime image; a card waiting for an image (wait: image <sha>) returns when its newest run contains the sha. unset = none."}
+- {name: UAT_HEALTH_URL, value: "{{inputs.uat_health_url}}", description: "URL on UAT that returns the deployed commit; unset = no UAT stage."}
+- {name: PERF_BUDGETS_PATH, value: "{{inputs.mapping_dir}}/perf-budgets.yaml", description: "Speed budgets for the engine and for the application's endpoints; budgets move only down."}
+- {name: MASKED_COPY, value: "{{inputs.masked_copy}}", description: "Name of the project asset holding the masked copy of the legacy data; unset = profile files only."}
+- {name: WIP_CAP, value: "{{inputs.wip_cap}}", description: "Most entity cards between Analysis and Code Review at once."}
+- {name: MIGRATOR_OPEN_PR_CAP, value: "{{inputs.open_pr_cap}}", description: "Most migrator pull requests open at once."}
+- {name: CI_LOOP_CAP, value: "3", description: "Returns to Build after the last human decision before a person must decide."}
+- {name: MAX_PR_LINES, value: "4000", description: "Largest pull request (additions plus deletions) Land merges without a person's size approval at that sha."}
+- {name: RUNNER_TEAM_ID, value: unset, description: "Id of the project team every card is assigned to; unset = round-robin over the agent members."}
+- {name: APP_ASK_WEBHOOK_URL, value: none, description: "Where an app ask is POSTed for the application team; none = tag the card app-ask and a person relays it."}
+- {name: ESCALATION_CHANNEL, value: "{{inputs.escalation_channel}}", description: "Chat channel id for escalations; unset = the board only."}
+- {name: PRODUCT_OWNER, value: "{{inputs.product_owner}}", description: "Who answers client (MQ) questions."}
+- {name: DELIVERY_LEAD, value: "{{inputs.delivery_lead}}", description: "Who answers team (MT), access and credential questions."}
+
+requires:
+  integrations:
+  - github
+  repositories:
+  - key: target
+    purpose: >-
+      The new application and the migration engine: migrator branches and pull requests live here, its CI gates every card, and its migrate and snapshot workflows run the rehearsals. Attach it with write access.
+  - key: legacy
+    purpose: >-
+      The old application's code, read only. Analysis and Review read it to learn where a value is written and read. Attach any repository when the legacy code is not available; the agents then work from the data alone.
